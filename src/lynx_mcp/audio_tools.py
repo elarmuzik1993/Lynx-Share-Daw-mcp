@@ -1,8 +1,15 @@
 """Rendering and measuring. Everything renders a private copy, so the open project never changes."""
 from __future__ import annotations
 
+import atexit
+import os
 import re
+import shlex
+import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
@@ -90,6 +97,67 @@ def measure_mixer_tracks(tracks: list[Ref] | None = None, pattern: Ref | None = 
         return row
     with ThreadPoolExecutor(PARALLEL) as pool:
         return {"tracks": list(pool.map(one, chosen))}
+
+
+CLOSE = 4.0  # dB: two tracks this near each other in a band compete for it
+
+
+def find_problems(master: dict, tracks: list[dict]) -> list[dict]:
+    """What a mix engineer would look at first, from measurements alone, worst first."""
+    found = []
+
+    def note(level: str, about: str, problem: str, advice: str) -> None:
+        found.append({"severity": level, "about": about, "problem": problem, "suggestion": advice})
+    peak = master["true_peak_dbtp"]
+    if master["full_scale_samples"]:
+        note("high", "Master", f"The mix clips: {master['full_scale_samples']} samples at full scale", "Lower the tracks, or put a limiter last on the Master")
+    elif peak > -1:
+        note("medium", "Master", f"True peak is {peak} dBTP", "Keep it at or below -1 dBTP; streaming codecs add overshoot")
+    crest = master["crest_factor_db"]
+    if crest is not None and crest < 8:
+        note("medium", "Master", f"Little dynamic range (crest factor {crest} dB)", "Ease compression or limiting")
+    stereo = master.get("stereo", {})
+    if stereo.get("correlation") is not None and stereo["correlation"] < 0.1:
+        note("high", "Master", f"Left and right nearly cancel (correlation {stereo['correlation']})", "Check the mix in mono; narrow the widest track")
+    if abs(stereo.get("left_minus_right_db") or 0) > 2:
+        side = "left" if stereo["left_minus_right_db"] > 0 else "right"
+        note("medium", "Master", f"The mix leans {side} by {abs(stereo['left_minus_right_db'])} dB", "Rebalance the pans")
+    heard = [t for t in tracks if not t["silent"]]
+    for t in heard:
+        if t["true_peak_dbtp"] > 0:
+            note("medium", t["name"], f"The track peaks at {t['true_peak_dbtp']} dBTP", "Turn it down; exports and some plugins clip above 0")
+        if t["correlation"] is not None and t["correlation"] < 0:
+            note("high", t["name"], f"The track is out of phase with itself (correlation {t['correlation']})", "It vanishes in mono; reduce its width")
+    for t in tracks:
+        if t["silent"]:
+            note("low", t["name"], "The track is silent in this song", "Check its mute and routing, or ignore it if unused")
+    level = {(t["name"], band): t["rms_db"] + db for t in heard for band, db in t["bands_db"].items()}
+    for i, a in enumerate(heard):
+        for b in heard[i + 1:]:
+            for band in ("sub", "bass", "low_mids"):
+                one, two = level[a["name"], band], level[b["name"], band]
+                # Only where the band matters to both tracks and to the mix.
+                if abs(one - two) <= CLOSE and min(a["bands_db"][band], b["bands_db"][band]) > -9 and max(one, two) > master["rms_db"] - 18:
+                    note("medium", f"{a['name']} + {b['name']}", f"Both are strong in the {band.replace('_', ' ')} ({one:.0f} and {two:.0f} dB)",
+                         "Cut one of them there with EQ, or duck it with setup_sidechain")
+    return sorted(found, key=lambda f: ("high", "medium", "low").index(f["severity"]))
+
+
+@tool(reads=True)
+def check_mix(pattern: Ref | None = None, start: float | None = None, end: float | None = None) -> dict:
+    """Look the whole mix over for problems: clipping, phase, balance, lost dynamics, and tracks that mask each other in the lows.
+
+    Renders the mix and every track, so it takes a while on a big song; start and end (beats) narrow what is measured.
+    The findings come from measurements, not from hearing: treat them as places to look.
+    """
+    document, index = _open(pattern)
+    sound, rate = _capture(document, index)
+    master = audio.measure(_part(sound, rate, document, start, end), rate)
+    tracks = measure_mixer_tracks(None, pattern, start, end)["tracks"]
+    problems = find_problems(master, tracks)
+    return {"problems": problems, "problem_count": len(problems), "integrated_lufs": master["integrated_lufs"], "true_peak_dbtp": master["true_peak_dbtp"],
+            "loudest_tracks": [{"name": t["name"], "lufs": t["integrated_lufs"]} for t in
+                               sorted((t for t in tracks if not t["silent"] and t["integrated_lufs"] is not None), key=lambda t: -t["integrated_lufs"])[:8]]}
 
 
 @tool(reads=True)
@@ -203,3 +271,98 @@ def export_project(path: str, overwrite: bool = False) -> dict:
     target = output_path(path, overwrite, set(PROJECTS))
     convert(lynx.read_document()[0], target)
     return {"file": str(target), "bytes": target.stat().st_size}
+
+
+# --- hearing it -------------------------------------------------------------------------------------------------
+
+_player: dict = {"process": None, "file": None}
+_player_lock = threading.Lock()
+
+
+def _player_command() -> list[str]:
+    if named := os.environ.get("LYNX_MCP_PLAYER"):
+        if os.name == "nt":  # backslashes are part of the path there
+            return [part.strip('"') for part in shlex.split(named, posix=False)]
+        return shlex.split(named)
+    if sys.platform == "darwin":
+        return ["afplay"]
+    if os.name == "nt":
+        return [sys.executable, "-c", "import sys, winsound; winsound.PlaySound(sys.argv[1], winsound.SND_FILENAME)"]
+    for player in (["pw-play"], ["paplay"], ["aplay", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]):
+        if shutil.which(player[0]):
+            return player
+    raise ValueError("No audio player was found; name one with LYNX_MCP_PLAYER")
+
+
+def _hush() -> bool:
+    process, file = _player["process"], _player["file"]
+    playing = process is not None and process.poll() is None
+    if playing:
+        process.terminate()
+        process.wait(5)
+    if file is not None:
+        Path(file).unlink(missing_ok=True)
+    _player.update(process=None, file=None)
+    return playing
+
+
+atexit.register(_hush)
+
+
+@tool()
+def preview(start: float | None = None, end: float | None = None, tracks: list[Ref] | None = None, pattern: Ref | None = None) -> dict:
+    """Play part of the song (or a pattern) to the user once, from start to end in beats, without touching LYNX's transport.
+
+    tracks lets them hear only some mixer tracks together, before the Master's effects. It returns while the sound plays;
+    stop_preview ends it early. The user hears it; you do not, so measure it if you need to know how it sounds.
+    """
+    document, index = _open(pattern)
+    if tracks:
+        chosen = list(dict.fromkeys(mixer_index(t, document) for t in tracks))
+        limit(len(chosen), 1, 16, "The number of tracks")
+        with ThreadPoolExecutor(PARALLEL) as pool:
+            takes = list(pool.map(lambda n: _try_capture(document, index, n), chosen))
+        heard = [t for t in takes if t is not None]
+        if not heard:
+            raise ValueError("Those tracks are silent here")
+        rate, length = heard[0][1], max(len(s) for s, _ in heard)
+        sound = sum(np.pad(s, ((0, length - len(s)), (0, 0))) for s, _ in heard)
+    else:
+        sound, rate = _capture(document, index)
+    sound = np.array(_part(sound, rate, document, start, end))
+    fade = min(len(sound) // 2, round(rate * 0.005))  # a cut in the middle of a wave would click
+    if fade and start:
+        sound[:fade] *= np.linspace(0, 1, fade)[:, None]
+    if fade and end is not None:
+        sound[-fade:] *= np.linspace(1, 0, fade)[:, None]
+    peak = float(np.max(np.abs(sound), initial=0.0))
+    if peak < 1e-4:
+        raise ValueError("That part is silent")
+    command = _player_command()
+    handle, name = tempfile.mkstemp(prefix="lynx-preview-", suffix=".wav")
+    os.close(handle)
+    audio.write_wav(name, sound / max(1.0, peak), rate)
+    with _player_lock:
+        _hush()
+        try:
+            process = subprocess.Popen([*command, name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            Path(name).unlink(missing_ok=True)
+            raise ValueError(f"The audio player did not start: {error}") from None
+        _player.update(process=process, file=name)
+    return {"playing": True, "seconds": round(len(sound) / rate, 2),
+            **({"turned_down_db": round(20 * float(np.log10(peak)), 2)} if peak > 1 else {})}
+
+
+def _try_capture(document: dict, pattern: int | None, insert: int) -> tuple[np.ndarray, int] | None:
+    try:
+        return _capture(document, pattern, insert)
+    except SilentRender:
+        return None
+
+
+@tool()
+def stop_preview() -> dict:
+    """Stop the sound that preview is playing."""
+    with _player_lock:
+        return {"was_playing": _hush()}

@@ -40,15 +40,16 @@ Any other MCP client can run `~/.local/share/lynx-mcp/bin/lynx-mcp` over stdio.
 | Area | Tools |
 |---|---|
 | Project | `get_project` `get_status` `launch_lynx` `set_project` `save_project_copy` `undo` `redo` `get_changes` |
-| Transport | `play` `stop` `set_loop` |
-| Channels | `list_instruments` `add_channel` `replace_instrument` `set_channel` |
-| Patterns and notes | `add_pattern` `clone_pattern` `set_pattern` `get_notes` `write_notes` `write_drums` `write_chords` `transform_notes` `quantize_notes` `humanize_notes` `copy_notes` `delete_notes` |
+| Playing | `play` `stop` `set_loop` `preview` `stop_preview` |
+| Channels | `list_instruments` `add_channel` `replace_instrument` `set_channel` `delete_channel` |
+| Sounds | `shape_synth` `set_arpeggiator` `find_sounds` `add_samples` |
+| Patterns and notes | `add_pattern` `clone_pattern` `set_pattern` `delete_pattern` `get_notes` `write_notes` `write_drums` `write_chords` `transform_notes` `quantize_notes` `humanize_notes` `copy_notes` `delete_notes` |
 | Harmony | `analyze_harmony` `check_bass` |
 | Playlist | `get_playlist` `arrange_song` `place_pattern` `place_audio` `edit_clips` `duplicate_clips` `remove_clips` `set_playlist_track` `add_marker` `remove_marker` `set_sections` |
-| Mixer | `get_mixer` `set_mixer_track` `set_track_eq` `set_send` `create_bus` `setup_sidechain` |
+| Mixer | `get_mixer` `set_mixer_track` `add_mixer_tracks` `set_track_eq` `set_send` `create_bus` `setup_sidechain` |
 | Effects and plugins | `list_effects` `add_effect` `remove_effect` `set_effect` `get_parameters` `set_parameters` `find_parameter_value` |
 | Automation | `automate` `set_automation_points` `list_automations` `place_automation` |
-| Measuring | `measure_mix` `measure_mixer_tracks` `measure_sections` `measure_file` `compare_with_reference` `find_silence` |
+| Measuring | `check_mix` `measure_mix` `measure_mixer_tracks` `measure_sections` `measure_file` `compare_with_reference` `find_silence` |
 | Rendering | `render_audio` `render_stems` `export_project` |
 | Anything else | `read_project_json` `edit_project_json` |
 
@@ -58,6 +59,15 @@ Any other MCP client can run `~/.local/share/lynx-mcp/bin/lynx-mcp` over stdio.
   fresh read of the project, and LYNX refuses it if the project changed meanwhile, so it cannot overwrite the user's work.
 - **Measuring and rendering** send a copy of the project to a second, windowless LYNX with a throwaway profile. The
   open project does not need to be saved and does not change.
+- **Sounds:** `shape_synth` designs sounds on LYNX's own Synth, from a preset or from scratch. `find_sounds` searches
+  your sample folders; `add_samples` puts samples into a copy of the project that you then open, because LYNX does not
+  let other apps bring new files into an open one.
+- **Hearing it:** `preview` plays any part of the song, or a few tracks alone, from a rendered copy, and leaves LYNX's
+  own playhead where it is. `stop` keeps the playhead too, so `play` carries on from there.
+- **Mix check:** `check_mix` measures the mix and each track, and lists clipping, phase trouble, lost dynamics, uneven
+  balance and tracks that mask each other in the lows.
+- **Deleting** a channel or pattern renumbers everything that refers to the ones after it. A project that uses a feature
+  the server cannot renumber is refused rather than risked.
 - **Harmony:** `analyze_harmony` names the chords in a pattern, with Roman numerals, and `check_bass` finds bass notes
   that clash with them. Both skip drum instruments; when a sampler plays drums, name the channels to read.
 - **Switches and menus** of plugins go to their nearest valid position. LYNX's own effects do not report theirs.
@@ -66,8 +76,7 @@ Any other MCP client can run `~/.local/share/lynx-mcp/bin/lynx-mcp` over stdio.
 ## Limits
 
 LYNX's API does not offer these yet, so they stay with the user: saving the open project, opening another one,
-importing new audio files, recording, pausing, and starting playback from a chosen position. Deleting a channel, pattern
-or mixer track is left out on purpose: everything in a project refers to them by position.
+bringing new audio files into the open project, recording, moving LYNX's own playhead, and editing during playback.
 
 ## Settings
 
@@ -76,6 +85,8 @@ or mixer track is left out on purpose: everything in a project refers to them by
 | `LYNX_BIN` | The LYNX program, when it is not in the usual place |
 | `LYNX_MCP_ALLOWED_PATHS` | Folders the server may read and write files in, separated by `:` (`;` on Windows). Unset: no limit |
 | `LYNX_MCP_RENDER_TIMEOUT` | Seconds one render may take (600) |
+| `LYNX_MCP_SOUND_PATHS` | More folders for `find_sounds`, separated the same way |
+| `LYNX_MCP_PLAYER` | The command `preview` plays WAV files with, when the system's own is not found |
 
 ## Tests
 
@@ -93,7 +104,7 @@ python3 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-The live tests start their own LYNX in a temporary profile, never the user's, and check results in rendered audio.
+The unit tests also run on Linux, macOS and Windows with every push. The live tests start their own LYNX in a temporary profile, never the user's, and check results in rendered audio.
 
 ## License
 
