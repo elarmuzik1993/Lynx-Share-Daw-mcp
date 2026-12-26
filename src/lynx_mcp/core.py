@@ -25,6 +25,7 @@ place_pattern puts the pattern in the Playlist.
 
 LYNX accepts edits only while playback is stopped (call stop). Each edit is one undo step in LYNX, except where a tool says it makes two.
 The user saves the project in LYNX; save_project_copy writes a separate copy.
+preview plays part of the song to the user. delete_channel and delete_pattern shift later indexes, so prefer names.
 Before and after a mix change, use measure_mix or measure_mixer_tracks so that you report what really changed.
 """
 

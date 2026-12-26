@@ -109,6 +109,20 @@ def set_mixer_track(track: Ref, volume_db: float | None = None, change_db: float
 
 
 @tool()
+def add_mixer_tracks(total: int) -> dict:
+    """Extend the mixer to this many tracks besides the Master, at most 500. A new LYNX project has 16."""
+    limit(total, 1, 500, "total")
+
+    def change(d: dict) -> dict:
+        had = len(d["mixer"]) - 1
+        if total <= had:
+            raise ValueError(f"The mixer has {had} tracks already")
+        d["mixer"] += [{"name": f"Insert {i}", "volume": 0.8, "pan": 0.0, "muted": False, "solo": False} for i in range(had + 1, total + 1)]
+        return {"added": total - had, "tracks": total}
+    return lynx.edit_document(change)
+
+
+@tool()
 def set_track_eq(track: Ref, low_db: float | None = None, mid_db: float | None = None, high_db: float | None = None,
                  low_hz: float | None = None, mid_hz: float | None = None, high_hz: float | None = None) -> dict:
     """Set a mixer track's built-in three-band EQ: gains -18 to 18 dB, frequencies 10 to 16000 Hz. For more bands add "Parametric EQ"."""
@@ -183,7 +197,7 @@ def create_bus(name: str, sources: list[Ref], track: Ref | None = None) -> dict:
             free = [i for i, m in enumerate(d["mixer"]) if i > 0 and i not in taken and i not in members
                     and m["name"] == f"Insert {i}" and not m.get("effects")]
             if not free:
-                raise ValueError("There is no free mixer track; name one with track")
+                raise ValueError("There is no free mixer track; name one with track, or add some with add_mixer_tracks")
             bus = free[0]
         if bus == 0 or bus in members or 0 in members:
             raise ValueError("The Master cannot be part of a bus, and a bus cannot feed itself")

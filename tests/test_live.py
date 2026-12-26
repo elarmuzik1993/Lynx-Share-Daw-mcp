@@ -4,6 +4,7 @@ The user's own LYNX, settings and projects are never touched: LYNX_PROFILE_DIR p
 """
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,8 +15,9 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from lynx_mcp import audio
 from lynx_mcp.client import settings_dir
-from lynx_mcp.render import lynx_binary
+from lynx_mcp.render import lynx_binary, render
 
 try:
     BINARY = lynx_binary()
@@ -32,7 +34,11 @@ def env(tmp_path_factory):
     if known.is_file():
         (profile / "LYNX").mkdir()
         shutil.copy2(known, profile / "LYNX/plugins.xml")
-    env = {**os.environ, "LYNX_PROFILE_DIR": str(profile), "LYNX_TEST_MODE": "1", "LYNX_CONTROL_ENABLED": "1"}
+    # What preview plays goes to a file here, not to the speakers.
+    player = profile / "player.py"
+    player.write_text(f"import shutil, sys, time\nshutil.copy(sys.argv[1], {str(profile / 'heard.wav')!r})\ntime.sleep(20)\n")
+    env = {**os.environ, "LYNX_PROFILE_DIR": str(profile), "LYNX_TEST_MODE": "1", "LYNX_CONTROL_ENABLED": "1",
+           "LYNX_MCP_PLAYER": shlex.join([sys.executable, str(player)])}
     app = subprocess.Popen([str(BINARY)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     record = profile / "LYNX/control/connection.json"
     deadline = time.monotonic() + 40
@@ -64,6 +70,11 @@ class Tools:
                     return text if _fails else json.loads(text)
                 await script(call)
         anyio.run(main)
+
+
+async def enough_tracks(call):
+    if (await call("get_project"))["mixer_track_count"] < 25:
+        assert (await call("add_mixer_tracks", total=24))["tracks"] == 24
 
 
 @pytest.fixture
@@ -299,4 +310,122 @@ def test_hosted_plugin_is_in_the_render(tools):
         shown = await call("find_parameter_value", track=14, slot=0, parameter="0", wanted=440)
         # Below the 880 Hz note but not far below: quieter, not silent, so a plugin that failed to load cannot pass.
         assert before - 45 < await level() < before - 6, (before, shown)
+    tools.run(script)
+
+
+def test_deleting_leaves_the_rest_sounding_the_same(tools):
+    async def script(call):
+        await enough_tracks(call)
+        plugin = [i for i in (await call("list_instruments", query="DLSMusicDevice"))["instruments"]]
+        for name, instrument, track in (("Del1", "3x Osc", 16), ("Keep1", "3x Osc", 17), ("Del2", "Synth", 18),
+                                        ("Keep2", plugin[0]["id"] if plugin else "3x Osc", 19)):
+            await call("add_channel", instrument=instrument, name=name, mixer_track=track)
+        for name, channels in (("Gone", ["Del1", "Keep1"]), ("Stays", ["Del1", "Keep1", "Del2", "Keep2"])):
+            await call("add_pattern", name=name)
+            for i, c in enumerate(channels):
+                await call("write_notes", pattern=name, channel=c, notes=[{"key": 57 + 3 * i, "start": 0, "length": 8}])
+        await call("place_pattern", pattern="Gone", start=300, track=30)
+        await call("place_pattern", pattern="Stays", start=308, track=31)
+        await call("automate", control="channel_volume", target="Del2", points=[[0, 0], [8, -20]], start=308, playlist_track=32)
+        await call("automate", control="channel_volume", target="Keep1", points=[[0, 0], [8, -20]], start=308, playlist_track=33)
+
+        async def levels():
+            rows = []
+            for a, b in ((308, 310), (313, 315)):
+                rows += (await call("measure_mixer_tracks", tracks=[17, 19], start=a, end=b))["tracks"]
+            return [r["rms_db"] for r in rows]
+        before, project = await levels(), await call("get_project")
+        assert before[0] - before[2] > 5, before  # the automation is heard
+        first = await call("delete_channel", channel="Del1")
+        assert first["notes_removed"] == 2
+        second = await call("delete_channel", channel="Del2")
+        assert second["automations_removed"] == 1 and second["clips_removed"] == 1
+        assert (await call("delete_pattern", pattern="Gone"))["clips_removed"] == 1
+        assert await levels() == pytest.approx(before, abs=0.3)
+        after = await call("get_project")
+        assert len(after["channels"]) == len(project["channels"]) - 2 and len(after["patterns"]) == len(project["patterns"]) - 1
+        for _ in range(3):  # each deletion is one undo step
+            await call("undo")
+        assert await call("get_project") == {**project, "can_redo": True}
+    tools.run(script)
+
+
+def test_synth_and_arpeggiator_are_heard(tools):
+    async def script(call):
+        await enough_tracks(call)
+        await call("add_channel", instrument="Synth", name="Shape", mixer_track=20)
+        await call("add_pattern", name="Shape")
+        await call("write_notes", pattern="Shape", channel="Shape", notes=[{"key": k, "start": 0, "length": 8} for k in ("A3",)])
+
+        async def heard(start=1, end=6):
+            return (await call("measure_mixer_tracks", tracks=[20], pattern="Shape", start=start, end=end))["tracks"][0]
+        for preset in ("bass", "sub", "pluck", "pad", "lead", "organ"):
+            assert (await call("shape_synth", channel="Shape", preset=preset))["oscillators"]
+            assert not (await heard(0, 2))["silent"], preset
+        await call("shape_synth", channel="Shape", preset="init", cutoff_hz=12000)
+        bright = await heard()
+        done = await call("shape_synth", channel="Shape", cutoff_hz=300, oscillators=[{"wave": "saw", "octave": -1}])
+        assert done["cutoff_hz"] == 300 and done["oscillators"][0]["octave"] == -1
+        dark = await heard()
+        assert dark["bands_db"]["high_mids"] < bright["bands_db"]["high_mids"] - 20, (bright, dark)
+        assert (await call("shape_synth", channel="Shape"))["cutoff_hz"] == 300  # only reports
+        await call("shape_synth", channel="Shape", preset="init")
+        assert "synthSettings" not in (await call("read_project_json", path=f"/channels/{len((await call('get_project'))['channels']) - 1}"))["value"]
+        steady = await heard()
+        await call("set_arpeggiator", channel="Shape", direction="up", octaves=2, step=0.5, gate=0.3)
+        assert (await heard())["crest_factor_db"] > steady["crest_factor_db"] + 2
+        await call("set_arpeggiator", channel="Shape", direction="off")
+        assert (await heard())["rms_db"] == pytest.approx(steady["rms_db"], abs=0.2)
+        assert "Synth" in await call("shape_synth", _fails=True, channel="Kick", preset="bass")
+    tools.run(script)
+
+
+def test_preview_and_mix_check(tools, env):
+    async def script(call):
+        await enough_tracks(call)
+        await call("add_channel", instrument="Synth", name="Low A", mixer_track=21)
+        await call("add_channel", instrument="Synth", name="Low B", mixer_track=22)
+        await call("add_pattern", name="Clash")
+        for name in ("Low A", "Low B"):
+            await call("shape_synth", channel=name, preset="sub")
+            await call("write_notes", pattern="Clash", channel=name, notes=[{"key": "A2", "start": 0, "length": 8}])
+        bpm = (await call("get_status"))["bpm"]
+        shown = await call("preview", pattern="Clash", start=2, end=6, tracks=["Insert 21"])
+        assert shown["seconds"] == pytest.approx(4 * 60 / bpm, abs=0.02)
+        file = os.path.join(env["LYNX_PROFILE_DIR"], "heard.wav")
+        for _ in range(50):
+            if os.path.exists(file) and os.path.getsize(file) > 1000:
+                break
+            await anyio.sleep(0.1)
+        await anyio.sleep(0.2)
+        sound, rate = audio.read_wav(file)
+        assert len(sound) / rate == pytest.approx(shown["seconds"], abs=0.02)
+        assert (await call("get_status"))["playing"] is False  # LYNX's own transport stays put
+        assert (await call("stop_preview"))["was_playing"] and not (await call("stop_preview"))["was_playing"]
+        assert "silent" in await call("preview", _fails=True, pattern="Clash", tracks=["Insert 1"])
+        report = await call("check_mix", pattern="Clash")
+        assert any(p["about"] == "Insert 21 + Insert 22" for p in report["problems"]), report
+    tools.run(script)
+
+
+def test_samples_in_a_copy(tools, tmp_path):
+    async def script(call):
+        tone = tmp_path / "Tone 330.wav"
+        import numpy as np
+        audio.write_wav(tone, 0.5 * np.sin(2 * np.pi * 330 * np.arange(48000) / 48000)[:, None], 48000)
+        assert (await call("find_sounds", query="tone", folder=str(tmp_path)))["found"] == 1
+        copy = tmp_path / "with samples.lynx"
+        project = await call("get_project")
+        done = await call("add_samples", save_as=str(copy), samples=[{"path": str(tone), "name": "Hit"}, {"path": str(tone), "name": "Clip", "at": 400}])
+        assert len(done["added"]) == 2 and await call("get_project") == project
+        assert "already exists" in await call("add_samples", _fails=True, save_as=str(copy), samples=[{"path": str(tone)}])
+        # LYNX itself loads the copy and plays the clip.
+        document = json.loads(copy.read_text())
+        clip = done["added"][1]
+        document["playlist"] = [row for row in document["playlist"] if row[5] == 1 and row[6] == clip["index"]]
+        document["playlist"][0][2] = 0
+        document.pop("loop", None)
+        render(document, tmp_path / "clip.wav")
+        sound, rate = audio.read_wav(tmp_path / "clip.wav")
+        assert audio.spectrum(sound, rate)["strongest_hz"][0]["hz"] == pytest.approx(330, abs=6)
     tools.run(script)

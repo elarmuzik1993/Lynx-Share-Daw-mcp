@@ -82,6 +82,18 @@ def _k_weight(audio: np.ndarray, rate: int) -> np.ndarray:
     return np.fft.irfft(spectrum, size, axis=0)[:len(audio)]
 
 
+def write_wav(path, audio: np.ndarray, rate: int) -> None:
+    """A 16-bit file with dither, which every player opens."""
+    import wave
+    noise = np.random.default_rng(0)
+    shaped = audio * 32766 + noise.random(audio.shape) - noise.random(audio.shape)
+    with wave.open(str(path), "wb") as file:
+        file.setnchannels(audio.shape[1])
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(np.clip(np.round(shaped), -32768, 32767).astype("<i2").tobytes())
+
+
 def _blocks(power: np.ndarray, rate: int, seconds: float, hop: float) -> np.ndarray:
     """Mean K-weighted power of overlapping windows (channels already summed)."""
     size, step = round(seconds * rate), round(hop * rate)

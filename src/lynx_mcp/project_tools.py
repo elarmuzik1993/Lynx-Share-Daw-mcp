@@ -139,7 +139,7 @@ def play(mode: Literal["song", "pattern"] | None = None, pattern: Ref | None = N
 
 @tool()
 def stop() -> dict:
-    """Stop playback (and recording). Most edits need this first."""
+    """Stop playback (and recording). Most edits need this first. The playhead stays, so play carries on from there."""
     return lynx.call("transport.stop", write=True)
 
 
