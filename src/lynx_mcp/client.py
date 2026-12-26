@@ -16,6 +16,8 @@ import secrets
 import socket
 import stat
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +25,10 @@ PROTOCOL = "lynx-control/1"
 MAX_FRAME = 1024 * 1024
 MAX_PATCH_OPS = 128
 RETRIES = 4
+# LYNX 0.1.35 saves these for some songs, but its Remote API does not know them and then refuses every document edit.
+# Both only time automation: without them, LYNX uses its own timing instead of FL Studio's.
+BLOCKING_FIELDS = {"flAutomationPpq": "written for a project imported from FL Studio",
+                   "tempoRev": "written for a song whose tempo is automated"}
 
 
 class LynxError(Exception):
@@ -53,7 +59,42 @@ def _is_hex(value: Any, size: int) -> bool:
     return isinstance(value, str) and len(value) == size and all(c in "0123456789abcdef" for c in value)
 
 
+def _titled_effects(document: dict, patch: list[dict]) -> list[str]:
+    """The effects with a title of their own that a patch changes."""
+    paths = [str(step.get("path", "")) + "/" for step in patch if isinstance(step, dict) and step.get("op") != "test"]
+    found = []
+    for i, track in enumerate(document.get("mixer", [])):
+        for slot, effect in enumerate(track.get("effects", [])):
+            here = f"/mixer/{i}/effects/{slot}/"
+            if "title" in effect and any(path.startswith(here) or here.startswith(path) for path in paths):
+                found.append(f"'{effect['title']}' (track '{track['name']}', slot {slot})")
+    return found
+
+
+def explain_refusal(error: LynxError, document: dict, patch: list[dict]) -> LynxError:
+    """Say which field makes LYNX refuse an edit, when it is one that LYNX itself wrote."""
+    if "editable document allowlist" not in str(error):
+        return error
+    found = [f"'{name}' ({why})" for name, why in BLOCKING_FIELDS.items() if name in document]
+    if not found:
+        if titled := _titled_effects(document, patch):
+            return LynxError(
+                f"LYNX refuses this edit because it changes an effect that has a title of its own: {', '.join(titled)}. LYNX's Remote "
+                "API does not support the 'title' field. Trying again will not help. set_parameters still works on the effect, and "
+                "other effects can be edited; the user makes this change in LYNX.", "blocked")
+        return error
+    return LynxError(
+        f"LYNX refuses this kind of edit for the whole project, because the project holds {' and '.join(found)}, which LYNX's "
+        "Remote API does not support. Trying again will not help. These still work: tempo, volume, pan, mute, solo, notes, patterns, "
+        "Playlist clips, adding instruments and effects, and plugin parameters. To lift the limit, call save_project_copy with "
+        "editable=true and ask the user to open that copy; otherwise the user makes this change in LYNX.", "blocked")
+
+
 class Client:
+    def __init__(self) -> None:
+        # LYNX keeps four project snapshots and drops them all at an edit, so tools running side by side take turns.
+        self._turn = threading.RLock()
+
     def record(self) -> dict:
         """Read the private discovery record. Read per request, because LYNX rotates it at every start."""
         path = discovery_path()
@@ -138,12 +179,14 @@ class Client:
     def transact(self, plan: Callable[[], tuple[str, dict, Any]]) -> tuple[dict, Any]:
         """Run plan() (read, then return op, args, extra) and send it; plan again if the project moved meanwhile."""
         for attempt in range(RETRIES):
-            op, args, extra = plan()
             try:
-                return self.call(op, args, write=True), extra
+                with self._turn:
+                    op, args, extra = plan()
+                    return self.call(op, args, write=True), extra
             except LynxError as error:
                 if error.code != "changed" or error.uncertain or attempt == RETRIES - 1:
                     raise
+            time.sleep(0.1 * (attempt + 1))
         raise AssertionError("unreachable")
 
     def write(self, op: str, args: dict) -> dict:
@@ -156,10 +199,12 @@ class Client:
     def read_document(self) -> tuple[dict, dict]:
         for attempt in range(RETRIES):
             try:
-                return self._read_document()
+                with self._turn:
+                    return self._read_document()
             except LynxError as error:
                 if error.code != "changed" or attempt == RETRIES - 1:
                     raise
+            time.sleep(0.1 * (attempt + 1))  # another program may be reading or editing too
         raise AssertionError("unreachable")
 
     def _read_document(self) -> tuple[dict, dict]:
@@ -175,7 +220,11 @@ class Client:
 
     def edit_document(self, change: Callable[[dict], Any]) -> Any:
         """Let change(document) edit a copy, then commit the difference as one undo step."""
+        document: dict = {}
+        patch: list[dict] = []
+
         def plan():
+            nonlocal document, patch
             document, seen = self.read_document()
             edited = copy.deepcopy(document)
             extra = change(edited)
@@ -188,6 +237,18 @@ class Client:
             return self.transact(plan)[1]
         except _NoChange as unchanged:
             return unchanged.extra
+        except LynxError as error:
+            raise explain_refusal(error, document, patch) from error
+
+    def patch_document(self, patch: list[dict]) -> dict:
+        """Send the caller's own JSON Patch once, planned on the project as it is now."""
+        with self._turn:
+            document, seen = self.read_document()
+            try:
+                return self.call("project.edit", {**self.fence(seen), "snapshotId": seen["snapshotId"],
+                                                  "expectedDocumentHash": seen["documentHash"], "patch": patch}, write=True)
+            except LynxError as error:
+                raise explain_refusal(error, document, patch) from error
 
     # --- notes --------------------------------------------------------------------------------------------------
 
