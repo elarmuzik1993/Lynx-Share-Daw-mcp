@@ -5,7 +5,7 @@ from typing import Literal
 
 from . import music
 from .client import LynxError
-from .core import Ref, channel_index, colour, find, given, limit, lynx, mixer_index, session, tool
+from .core import Ref, channel_index, colour, edit_with_controls, find, given, limit, lynx, mixer_index, session, tool
 from .project_tools import catalog, choose
 
 
@@ -38,15 +38,49 @@ def _devices(index: int) -> list[dict]:
 
 @tool(reads=True)
 def get_mixer(track: Ref | None = None) -> dict:
-    """Levels, routing, sends, EQ and effects of one mixer track, or of every track in use."""
+    """Levels, routing, sends, EQ and effects of one mixer track, or of every track in use.
+
+    The list of all tracks leaves out what is at its default: pan 0, not muted or soloed, no sends, sent to the Master and so on.
+    An EQ appears only when it boosts or cuts.
+    """
     document, _ = lynx.read_document()
     if track is not None:
         index = mixer_index(track, document)
         return {**_strip(document, index), "effects": _effects(document, index)}
-    used = [i for i, m in enumerate(document["mixer"]) if i == 0 or m["name"] != f"Insert {i}" or m.get("effects") or m.get("sends")
-            or any(c.get("mixer") == i for c in document["channels"])]
-    return {"tracks": [{**_strip(document, i), "effects": [e["name"] for e in _devices(i)] if document["mixer"][i].get("effects") else []}
-                       for i in used], "track_count": len(document["mixer"])}
+    used = _in_use(document)
+    effects: dict[int, list[str]] = {}
+    for d in lynx.call("plugin.inspect")["devices"]:
+        if d["target"]["kind"] == "effect":
+            effects.setdefault(d["target"]["mixerIndex"], []).append(d["name"])
+    shown = {document["mixer"][i]["name"] for i in used}
+    tracks = []
+    for i in used:
+        strip = {**_strip(document, i), "effects": effects.get(i, [])}
+        strip["receives_from"] = [name for name in strip["receives_from"] if name in shown]
+        if not any(band["gain_db"] for band in strip.get("eq", [])):
+            strip.pop("eq", None)
+        strip["sends"] = [{k: v for k, v in send.items() if v is not False} for send in strip["sends"]]
+        tracks.append({k: v for k, v in strip.items() if k not in STRIP_DEFAULTS or v != STRIP_DEFAULTS[k]})
+    return {"tracks": tracks, "track_count": len(document["mixer"]), "unused_tracks": len(document["mixer"]) - len(used)}
+
+
+STRIP_DEFAULTS = {"pan": 0, "muted": False, "solo": False, "stereo_separation": 0, "phase_inverted": False, "sends": [], "to_master": True,
+                  "effects_on": True, "channels": [], "receives_from": [], "effects": []}
+
+
+def _in_use(document: dict) -> list[int]:
+    """Tracks with a name, a channel or an effect, and those they send to. A send alone does not count: FL Studio
+    templates route every empty track to a bus."""
+    mixer = document["mixer"]
+    used = {0} | {c.get("mixer") for c in document["channels"] if 0 <= c.get("mixer", -1) < len(mixer)}
+    used |= {i for i, m in enumerate(mixer) if m["name"] != f"Insert {i}" or m.get("effects")}
+    waiting = list(used)
+    while waiting:
+        for target, _ in mixer[waiting.pop()].get("sends", []):
+            if target not in used:
+                used.add(target)
+                waiting.append(target)
+    return sorted(used)
 
 
 def _effects(document: dict, index: int) -> list[dict]:
@@ -97,12 +131,13 @@ def set_mixer_track(track: Ref, volume_db: float | None = None, change_db: float
                     m.pop(key, None)
                     if value != default:
                         m[key] = value
-        lynx.edit_document(change)
+        refused = edit_with_controls(change, "mixer.set", {"index": index, **levels} if levels else {})
     else:
         lynx.write("mixer.set", {"index": index, **levels})
+        refused = {}
     document, _ = lynx.read_document() if rest else (None, None)
     if document:
-        return _strip(document, index)
+        return {**_strip(document, index), **refused}
     m = session()["mixer"][index]
     return {"index": index, "name": m["name"], "volume_db": music.mixer_db(m["volume"]), "pan": round(m["pan"], 3),
             "muted": m["muted"], "solo": m["solo"]}

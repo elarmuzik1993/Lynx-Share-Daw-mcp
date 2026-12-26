@@ -6,6 +6,7 @@ import inspect
 from typing import Any, Callable
 
 import anyio.to_thread
+import pydantic_core
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -40,7 +41,9 @@ def tool(*, reads: bool = False, destructive: bool = False) -> Callable:
         @functools.wraps(function)
         async def run(*args, **kwargs):
             try:
-                return await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs))
+                result = await anyio.to_thread.run_sync(functools.partial(function, *args, **kwargs))
+                # FastMCP would indent it, which makes long answers far longer.
+                return pydantic_core.to_json(result, fallback=str).decode()
             except (LynxError, ValueError) as error:
                 raise ToolError(str(error)) from error
         run.__signature__ = inspect.signature(function, eval_str=True)
@@ -70,6 +73,21 @@ def find(items: list[dict], ref: Ref, what: str) -> int:
             raise ValueError(f"Several {what}s match '{ref}' (indexes {matches}); use the index")
     shown = ", ".join(str(item.get("name", "")) for item in items[:40])
     raise ValueError(f"There is no {what} called '{ref}'. There are: {shown}")
+
+
+def edit_with_controls(change: Callable[[dict], Any], op: str, controls: dict) -> dict:
+    """Edit the project in one step. If LYNX refuses all such edits here, still set the controls that have their own request.
+
+    Returns what to add to the tool's answer: nothing, or why the rest was not changed.
+    """
+    try:
+        lynx.edit_document(change)
+    except LynxError as error:
+        if error.code != "blocked" or not controls:
+            raise
+        lynx.write(op, controls)
+        return {"rest_not_changed": str(error)}
+    return {}
 
 
 def session() -> dict:

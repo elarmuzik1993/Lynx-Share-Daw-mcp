@@ -2,6 +2,7 @@
 
 The user's own LYNX, settings and projects are never touched: LYNX_PROFILE_DIR points everything elsewhere.
 """
+import contextlib
 import json
 import os
 import shlex
@@ -26,9 +27,8 @@ except Exception:
 pytestmark = [pytest.mark.live, pytest.mark.skipif(BINARY is None, reason="LYNX is not installed")]
 
 
-@pytest.fixture(scope="module")
-def env(tmp_path_factory):
-    profile = tmp_path_factory.mktemp("profile")
+@contextlib.contextmanager
+def running_lynx(profile, project=None):
     # A new profile knows no plugins until it has scanned them, so start from a copy of the user's list.
     known = settings_dir() / "plugins.xml"
     if known.is_file():
@@ -39,17 +39,25 @@ def env(tmp_path_factory):
     player.write_text(f"import shutil, sys, time\nshutil.copy(sys.argv[1], {str(profile / 'heard.wav')!r})\ntime.sleep(20)\n")
     env = {**os.environ, "LYNX_PROFILE_DIR": str(profile), "LYNX_TEST_MODE": "1", "LYNX_CONTROL_ENABLED": "1",
            "LYNX_MCP_PLAYER": shlex.join([sys.executable, str(player)])}
-    app = subprocess.Popen([str(BINARY)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    app = subprocess.Popen([str(BINARY), *([str(project)] if project else [])], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     record = profile / "LYNX/control/connection.json"
     deadline = time.monotonic() + 40
     while not record.exists() and time.monotonic() < deadline:
         time.sleep(0.2)
-    yield env
-    app.terminate()
     try:
-        app.wait(10)
-    except subprocess.TimeoutExpired:
-        app.kill()
+        yield env
+    finally:
+        app.terminate()
+        try:
+            app.wait(10)
+        except subprocess.TimeoutExpired:
+            app.kill()
+
+
+@pytest.fixture(scope="module")
+def env(tmp_path_factory):
+    with running_lynx(tmp_path_factory.mktemp("profile")) as env:
+        yield env
 
 
 class Tools:
@@ -429,3 +437,44 @@ def test_samples_in_a_copy(tools, tmp_path):
         sound, rate = audio.read_wav(tmp_path / "clip.wav")
         assert audio.spectrum(sound, rate)["strongest_hz"][0]["hz"] == pytest.approx(330, abs=6)
     tools.run(script)
+
+
+def test_fl_studio_import(tools, tmp_path):
+    """LYNX refuses every document edit of a project that holds flAutomationPpq, as an imported .flp does."""
+    song, copy = tmp_path / "import.lynx", tmp_path / "editable.lynx"
+
+    async def save(call):
+        await call("save_project_copy", path=str(song))
+    tools.run(save)
+    song.write_text(json.dumps({**json.loads(song.read_text()), "flAutomationPpq": 96}))
+
+    async def opened(call, name):
+        for _ in range(100):
+            if (await call("get_status"))["project"] == name:
+                return
+            await anyio.sleep(0.2)
+        raise AssertionError(f"{name} did not open")
+
+    async def refused(call):
+        await opened(call, "import")
+        assert (await call("set_project", bpm=151))["bpm"] == 151
+        both = await call("set_project", bpm=152, title="Not possible")
+        assert both["bpm"] == 152 and "FL Studio" in both["rest_not_changed"] and "title" not in both
+        track = await call("set_mixer_track", track=1, volume_db=-7, name="Not possible")
+        assert track["volume_db"] == pytest.approx(-7, abs=0.05) and track["name"] != "Not possible" and track["rest_not_changed"]
+        channel = await call("set_channel", channel=0, volume_db=-5, name="Not possible")
+        assert channel["volume_db"] == pytest.approx(-5, abs=0.05) and channel["name"] != "Not possible" and channel["rest_not_changed"]
+        assert "editable=true" in await call("set_track_eq", _fails=True, track=1, low_db=-3)
+        assert "editable=true" in await call("edit_project_json", _fails=True, patch=[{"op": "replace", "path": "/bpm", "value": 90}])
+        assert (await call("save_project_copy", path=str(copy), editable=True))["left_out"] == ["flAutomationPpq"]
+    (tmp_path / "a").mkdir()
+    with running_lynx(tmp_path / "a", song) as env:
+        Tools(env).run(refused)
+
+    async def allowed(call):
+        await opened(call, "editable")
+        assert (await call("set_track_eq", track=1, low_db=-3))["eq"][0]["gain_db"] == -3
+        assert "rest_not_changed" not in await call("set_mixer_track", track=1, name="Possible")
+    (tmp_path / "b").mkdir()
+    with running_lynx(tmp_path / "b", copy) as env:
+        Tools(env).run(allowed)

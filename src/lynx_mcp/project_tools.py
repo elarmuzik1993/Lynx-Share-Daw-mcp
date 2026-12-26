@@ -9,8 +9,8 @@ import time
 from typing import Any, Literal
 
 from . import music
-from .client import LynxError
-from .core import Ref, channel_index, given, limit, lynx, mixer_index, session, tool
+from .client import BLOCKING_FIELDS, LynxError
+from .core import Ref, channel_index, edit_with_controls, given, limit, lynx, mixer_index, session, tool
 from .render import allowed, lynx_binary, output_path
 
 
@@ -115,10 +115,14 @@ def set_project(bpm: float | None = None, beats_per_bar: int | None = None, beat
             d["info"] = {k: v for k, v in merged.items() if v != ""}
             if not d["info"]:
                 del d["info"]
-    lynx.edit_document(change)
+    if list(root) == ["bpm"] and not info:
+        lynx.write("tempo.set", {"bpm": bpm})
+        refused = {}
+    else:
+        refused = edit_with_controls(change, "tempo.set", given(bpm=bpm))
     s = lynx.call("status")
     return {"bpm": s["bpm"], "time_signature": f"{s['beatsPerBar']}/{s['beatUnit']}",
-            "plays": "song" if s["songMode"] else "pattern", **info, **given(swing=swing)}
+            "plays": "song" if s["songMode"] else "pattern", **(refused or {**info, **given(swing=swing)})}
 
 
 @tool()
@@ -173,14 +177,19 @@ def get_changes(since_revision: int) -> dict:
 
 
 @tool()
-def save_project_copy(path: str, overwrite: bool = False) -> dict:
-    """Write a copy of the open project to a new .lynx file. It does not save the open project itself: the user does that in LYNX."""
+def save_project_copy(path: str, overwrite: bool = False, editable: bool = False) -> dict:
+    """Write a copy of the open project to a new .lynx file. It does not save the open project itself: the user does that in LYNX.
+
+    editable=true is for a project whose edits LYNX refuses, such as an FL Studio import: it leaves out the fields that cause
+    it. Automation in the copy then follows LYNX's timing instead of FL Studio's, a very small difference. The user opens the copy.
+    """
     target = output_path(path, overwrite, {".lynx"})
     if (current := lynx.call("status")["project"]["path"]) and allowed_same(current, target):
         raise ValueError("That is the project open in LYNX. Ask the user to save it there, or choose another name.")
     document, _ = lynx.read_document()
+    left_out = [name for name in BLOCKING_FIELDS if editable and document.pop(name, None) is not None]
     target.write_text(json.dumps(document), encoding="utf-8")
-    return {"saved_copy": str(target), "bytes": target.stat().st_size}
+    return {"saved_copy": str(target), "bytes": target.stat().st_size, **({"left_out": left_out} if editable else {})}
 
 
 def allowed_same(current: str, target) -> bool:
@@ -262,12 +271,13 @@ def set_channel(channel: Ref, volume_db: float | None = None, pan: float | None 
             if target is None:
                 raise LynxError("The channel is gone; read the project again")
             target.update({**levels, **rest})
-        lynx.edit_document(change)
+        refused = edit_with_controls(change, "channel.set", {"index": index, **levels} if levels else {})
     else:
         lynx.write("channel.set", {"index": index, **levels})
+        refused = {}
     now = session()["channels"][index]
     return {"index": index, "name": now["name"], "volume_db": music.channel_db(now["volume"]), "pan": round(now["pan"], 3),
-            "muted": now["muted"], "mixer_track": now["mixer"]}
+            "muted": now["muted"], "mixer_track": now["mixer"], **refused}
 
 
 # --- low-level access -------------------------------------------------------------------------------------------
@@ -306,7 +316,5 @@ def edit_project_json(patch: list[dict]) -> dict:
     """
     if not 1 <= len(patch) <= 128:
         raise ValueError("Give 1 to 128 operations")
-    _, seen = lynx.read_document()
-    result = lynx.call("project.edit", {**lynx.fence(seen), "snapshotId": seen["snapshotId"],
-                                        "expectedDocumentHash": seen["documentHash"], "patch": patch}, write=True)
+    result = lynx.patch_document(patch)
     return {"changed": result["changed"], "operations": result["operationCount"]}
