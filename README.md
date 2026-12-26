@@ -90,3 +90,7 @@ python3 -m venv .venv
 ```
 
 The live tests start their own LYNX in a temporary profile, never the user's, and check results in rendered audio.
+
+## License
+
+[GNU General Public License v3.0](LICENSE)
