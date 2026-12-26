@@ -93,6 +93,16 @@ def test_song_from_nothing(tools, tmp_path):
         assert (await call("get_playlist"))["sections"] == [{"name": "Intro", "start": 0, "length": 8}, {"name": "Verse", "start": 8, "length": 16}]
         harmony = await call("analyze_harmony", pattern="Harmony")
         assert harmony["likely_keys"][0]["key"] in ("A minor", "C major", "F major")
+        read = await call("analyze_harmony", pattern="Harmony", key="A minor")
+        assert read["progression"] == "Am7 | Fmaj7 | C | G" and read["numerals"] == "i7 | VImaj7 | III | VII", read
+        # Drums share the song but not the harmony.
+        assert "no pitched notes" in await call("analyze_harmony", _fails=True, pattern="Drums")
+        fit = await call("check_bass", bass_pattern="Harmony", bass_channel="Bass", key="A minor")
+        assert fit["roles"] == {"root": 4} and fit["notes_to_check"] == [], fit
+        await call("add_pattern", name="Wrong bass")
+        await call("write_notes", pattern="Wrong bass", channel="Bass", notes=[{"key": "A1", "start": 0, "length": 2}, {"key": "Bb1", "start": 2, "length": 2}])
+        fit = await call("check_bass", bass_pattern="Wrong bass", bass_channel="Bass", chords_pattern="Harmony", chords_channels=["Synth"])
+        assert fit["bass_notes"] == 8 and fit["notes_to_check"][0]["verdict"] == "clash" and fit["notes_to_check"][0]["nearest_chord_note"] == "A1", fit
         mix = await call("measure_mix", target="spotify")
         assert not mix["silent"] and 11.5 < mix["seconds"] < 20, mix
         sections = (await call("measure_sections"))["sections"]
@@ -268,6 +278,13 @@ def test_routing_is_heard(tools):
 @pytest.mark.skipif(sys.platform != "darwin", reason="uses a plugin that comes with macOS")
 def test_hosted_plugin_is_in_the_render(tools):
     async def script(call):
+        if (await call("list_effects", query="AUGraphicEQ"))["effects"]:
+            slot = (await call("add_effect", track=15, effect="AUGraphicEQ"))["slot"]
+            bands = (await call("get_parameters", track=15, slot=slot, query="Number of Bands"))["parameters"][0]
+            assert bands["steps"] == 2
+            for asked, value in ((0.3, 0), (0.6, 1)):  # LYNX refuses both as they are
+                done = await call("set_parameters", track=15, slot=slot, values={"Number of Bands": asked})
+                assert done["parameters"][0]["value"] == value
         found = [e for e in (await call("list_effects", query="AULowpass"))["effects"]]
         if not found:
             pytest.skip("AULowpass is not in LYNX's plugin list")

@@ -6,8 +6,8 @@ from typing import Callable, Literal, TypedDict
 
 from typing_extensions import NotRequired
 
-from . import music
-from .core import Ref, channel_index, find, given, limit, lynx, pattern_index, session, tool
+from . import harmony, music
+from .core import Ref, channel_index, given, limit, lynx, pattern_index, session, tool
 
 
 class NoteIn(TypedDict):
@@ -283,30 +283,99 @@ def _rework(pattern: Ref, channel: Ref | None, start: float, end: float | None, 
     return lynx.edit_notes(index, change)
 
 
+# --- harmony ----------------------------------------------------------------------------------------------------
+
+# Instruments that play no pitches, by the numbers the Remote API gives LYNX's own: Kick, Snare, Hat, Clap, controller,
+# Drumpad, DrumSynth, Fruit Kick, BassDrum, Drumaxx, Fruity Slicer, Slicex and FPC. A sampler or plugin does not tell.
+UNPITCHED = {"audioClip", *(f"native:{kind}" for kind in (0, 1, 2, 3, 8, 10, 12, 23, 24, 36, 50, 51, 52))}
+
+
+def _pitched(state: dict, pattern: int, wanted: set[int] | None) -> list[dict]:
+    """A pattern's sounding notes, from the wanted channels or from every channel that plays pitches."""
+    if not state["patterns"][pattern]["noteCount"]:
+        return []
+    return [n for n in lynx.read_notes(pattern)[0] if not n["muted"] and
+            (n["channel"] in wanted if wanted is not None else state["channels"][n["channel"]]["instrument"] not in UNPITCHED)]
+
+
+def _keys(state: dict, wanted: set[int] | None) -> list[dict]:
+    """The song's likeliest keys: a single pattern is often too short to tell, for example, C major from A minor."""
+    found = [(n["key"], n["length"]) for i in range(len(state["patterns"])) for n in _pitched(state, i, wanted)]
+    return harmony.detect(found)
+
+
+def _place(tick: int, bar: int) -> dict:
+    return {"beat": music.beats(tick), "bar": tick // bar + 1}
+
+
 @tool(reads=True)
-def analyze_harmony(pattern: Ref | None = None, channels: list[Ref] | None = None) -> dict:
-    """Likeliest keys, note range and the notes sounding on each beat, for one pattern or all of them. Leave drums out with channels."""
+def analyze_harmony(pattern: Ref | None = None, channels: list[Ref] | None = None, key: str | None = None,
+                    window: Literal["auto", "beat", "half", "bar"] = "auto") -> dict:
+    """Key of the song and, for one pattern, its chords with Roman numerals. Name the channels when a sampler plays drums.
+
+    window "auto" starts a chord where two or more notes start together, or goes bar by bar for arpeggios and melodies.
+    key, e.g. "Bb minor", replaces the detected one. missing and extra say how a chord's notes differ from its name.
+    """
     state = session()
-    chosen = range(len(state["patterns"])) if pattern is None else [pattern_index(pattern, state)]
-    wanted = None if channels is None else {find(state["channels"], c, "channel") for c in channels}
-    drums = {"native:0", "native:1", "native:2", "native:3"}
-    notes = []
-    for index in chosen:
-        if state["patterns"][index]["noteCount"]:
-            notes += [n for n in lynx.read_notes(index)[0] if not n["muted"] and
-                      (n["channel"] in wanted if wanted is not None else state["channels"][n["channel"]]["instrument"] not in drums)]
+    wanted = None if channels is None else {channel_index(c, state) for c in channels}
+    likely = _keys(state, wanted)
+    if not likely and key is None:
+        raise ValueError("There are not enough pitched notes to analyse")
+    root, minor, name = harmony.parse_key(key or likely[0]["key"])
+    result = {"key": name, "key_given": key is not None, "likely_keys": likely}
+    if pattern is None:
+        return result
+    index = pattern_index(pattern, state)
+    notes = _pitched(state, index, wanted)
     if not notes:
-        raise ValueError("There are no pitched notes to analyse")
-    result = {"notes": len(notes), "likely_keys": music.detect_key([(n["key"], n["length"]) for n in notes]),
-              "lowest": music.note_name(min(n["key"] for n in notes)), "highest": music.note_name(max(n["key"] for n in notes))}
-    if pattern is not None:
-        last = max(n["start"] + n["length"] for n in notes)
-        sounding = []
-        for beat in range(min(128, -(-last // music.PPQ))):
-            at = beat * music.PPQ
-            keys = sorted({n["key"] for n in notes if n["start"] < at + music.PPQ and n["start"] + n["length"] > at})
-            names = [music.note_name(k) for k in keys]
-            if names and (not sounding or sounding[-1]["notes"] != names):
-                sounding.append({"beat": beat, "notes": names})
-        result["sounding"] = sounding
-    return result
+        raise ValueError("That pattern has no pitched notes")
+    flats = harmony.uses_flats(root, minor)
+    chords = harmony.progression(notes, window, state["barTicks"])
+    return {**result, "pattern": state["patterns"][index]["name"],
+            "progression": " | ".join(harmony.symbol(c, flats) or "?" for c in chords),
+            "numerals": " | ".join(harmony.numeral(c, root, minor) or "?" for c in chords),
+            "chords": [{**_place(c["start"], state["barTicks"]), "length": music.beats(c["end"] - c["start"]),
+                        "chord": harmony.symbol(c, flats), "numeral": harmony.numeral(c, root, minor),
+                        "notes": [music.note_name(k, flats) for k in c["keys"]],
+                        **{k: [harmony.spell(n, flats) for n in c[k]] for k in ("missing", "extra") if c[k]}}
+                       for c in chords],
+            "lowest": music.note_name(min(n["key"] for n in notes), flats), "highest": music.note_name(max(n["key"] for n in notes), flats)}
+
+
+@tool(reads=True)
+def check_bass(bass_pattern: Ref, bass_channel: Ref, chords_pattern: Ref | None = None, chords_channels: list[Ref] | None = None,
+               key: str | None = None) -> dict:
+    """Check each bass note against the chord above it: its role in the chord, and which notes clash.
+
+    chords_pattern defaults to the bass's own pattern; the shorter of the two repeats under the other. A "passing" note is
+    outside the chord but short; a "clash" is long and a semitone from a chord note; an "outside" note is long but milder.
+    """
+    state = session()
+    bass_at, bass = pattern_index(bass_pattern, state), channel_index(bass_channel, state)
+    chords_at = bass_at if chords_pattern is None else pattern_index(chords_pattern, state)
+    wanted = None if chords_channels is None else {channel_index(c, state) for c in chords_channels}
+    if wanted is not None and bass in wanted and chords_at == bass_at:
+        raise ValueError("The bass channel cannot be one of the chord channels")
+    low = _pitched(state, bass_at, {bass})
+    high = [n for n in _pitched(state, chords_at, wanted) if n["channel"] != bass]
+    if not low or not high:
+        raise ValueError("The bass channel has no notes in that pattern" if not low else
+                         "There are no chord notes besides the bass; give chords_pattern or chords_channels")
+    likely = _keys(state, None if wanted is None else wanted | {bass})
+    root, minor, name = harmony.parse_key(key or likely[0]["key"])
+    flats = harmony.uses_flats(root, minor)
+    sizes = [state["patterns"][i]["effectiveLengthTicks"] for i in (bass_at, chords_at)]
+    span = max(sizes)
+    low = harmony.repeat(low, sizes[0], span)
+    chords = harmony.repeat_chords(harmony.progression(high, "auto", state["barTicks"]), sizes[1], span)
+    counts: dict[str, int] = {}
+    problems = []
+    for note in sorted(low, key=lambda n: n["start"]):
+        found = harmony.judge_bass(note, chords)
+        counts[found["role"]] = counts.get(found["role"], 0) + 1
+        if found["role"] in ("clash", "outside", "passing"):
+            problems.append({**_place(note["start"], state["barTicks"]), "note": music.note_name(note["key"], flats),
+                             "length": music.beats(note["length"]), "chord": harmony.symbol(found["chord"], flats),
+                             "verdict": found["role"], "nearest_chord_note": music.note_name(found["nearest"], flats)})
+    return {"key": name, "bass_notes": len(low), "roles": counts,
+            "clashes": counts.get("clash", 0), "notes_to_check": problems[:100]}
