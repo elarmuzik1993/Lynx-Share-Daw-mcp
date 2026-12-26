@@ -72,7 +72,8 @@ Any other MCP client can run `~/.local/share/lynx-mcp/bin/lynx-mcp` over stdio.
 - **Projects imported from FL Studio** (and songs with an automated tempo) hold a field that LYNX 0.1.35 does not accept in
   edits, so it refuses names, routing, EQ, sections, `shape_synth` and other changes made to the project's data. Tempo, levels,
   notes, clips, effects and parameters still work. `save_project_copy` with `editable=true` writes a copy without the field,
-  which can be edited fully once you open it; its automation follows LYNX's timing instead of FL Studio's.
+  which can be edited once you open it; its automation follows LYNX's timing instead of FL Studio's. An effect that has a
+  title of its own still refuses `set_effect`, though not `set_parameters`.
 - **Deleting** a channel or pattern renumbers everything that refers to the ones after it. A project that uses a feature
   the server cannot renumber is refused rather than risked.
 - **Harmony:** `analyze_harmony` names the chords in a pattern, with Roman numerals, and `check_bass` finds bass notes

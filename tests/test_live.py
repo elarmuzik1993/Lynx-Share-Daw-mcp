@@ -444,9 +444,13 @@ def test_fl_studio_import(tools, tmp_path):
     song, copy = tmp_path / "import.lynx", tmp_path / "editable.lynx"
 
     async def save(call):
+        await call("add_effect", track=14, effect="Compressor")
         await call("save_project_copy", path=str(song))
     tools.run(save)
-    song.write_text(json.dumps({**json.loads(song.read_text()), "flAutomationPpq": 96}))
+    document = json.loads(song.read_text())
+    document["flAutomationPpq"] = 96
+    document["mixer"][14]["effects"][0]["title"] = "My comp"  # LYNX refuses edits of an effect with a title too
+    song.write_text(json.dumps(document))
 
     async def opened(call, name):
         for _ in range(100):
@@ -475,6 +479,9 @@ def test_fl_studio_import(tools, tmp_path):
         await opened(call, "editable")
         assert (await call("set_track_eq", track=1, low_db=-3))["eq"][0]["gain_db"] == -3
         assert "rest_not_changed" not in await call("set_mixer_track", track=1, name="Possible")
+        assert "'My comp'" in await call("set_effect", _fails=True, track=14, slot=0, mix=0.5)
+        await call("set_parameters", track=14, slot=0, values={"Threshold": 0.5})
+        await call("set_track_eq", track=14, low_db=-3)
     (tmp_path / "b").mkdir()
     with running_lynx(tmp_path / "b", copy) as env:
         Tools(env).run(allowed)

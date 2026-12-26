@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from lynx_mcp import mix_tools
-from lynx_mcp.client import Client, LynxError
+from lynx_mcp.client import Client, LynxError, explain_refusal
 
 
 class FakeLynx(Client):
@@ -62,6 +62,15 @@ def test_a_refusal_names_the_field_that_causes_it():
     with pytest.raises(LynxError, match="FL Studio.*editable=true") as caught:
         FakeLynx({"bpm": 120, "flAutomationPpq": 96}).edit_document(lambda d: d.update(bpm=130))
     assert caught.value.code == "blocked"
+
+
+@pytest.mark.parametrize("path, named", [("/mixer/0/effects/1/mix", True), ("/mixer/0/effects", True), ("/mixer/0/effects/0/mix", False),
+                                         ("/mixer/0/effects/10/mix", False), ("/mixer/0/name", False)])
+def test_a_titled_effect_is_named_only_when_the_edit_changes_it(path, named):
+    document = {"mixer": [{"name": "Bass", "effects": [{}, {"title": "My EQ"}]}]}
+    refusal = LynxError("Project field is not on the editable document allowlist", "invalid")
+    told = explain_refusal(refusal, document, [{"op": "replace", "path": path, "value": 1}])
+    assert ("'My EQ' (track 'Bass', slot 1)" in str(told)) == named and (told is refusal) != named
 
 
 def test_mixer_tracks_in_use():

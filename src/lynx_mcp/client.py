@@ -59,10 +59,29 @@ def _is_hex(value: Any, size: int) -> bool:
     return isinstance(value, str) and len(value) == size and all(c in "0123456789abcdef" for c in value)
 
 
-def explain_refusal(error: LynxError, document: dict) -> LynxError:
-    """Say why LYNX refuses every document edit of this project, when that is the reason."""
+def _titled_effects(document: dict, patch: list[dict]) -> list[str]:
+    """The effects with a title of their own that a patch changes."""
+    paths = [str(step.get("path", "")) + "/" for step in patch if isinstance(step, dict) and step.get("op") != "test"]
+    found = []
+    for i, track in enumerate(document.get("mixer", [])):
+        for slot, effect in enumerate(track.get("effects", [])):
+            here = f"/mixer/{i}/effects/{slot}/"
+            if "title" in effect and any(path.startswith(here) or here.startswith(path) for path in paths):
+                found.append(f"'{effect['title']}' (track '{track['name']}', slot {slot})")
+    return found
+
+
+def explain_refusal(error: LynxError, document: dict, patch: list[dict]) -> LynxError:
+    """Say which field makes LYNX refuse an edit, when it is one that LYNX itself wrote."""
+    if "editable document allowlist" not in str(error):
+        return error
     found = [f"'{name}' ({why})" for name, why in BLOCKING_FIELDS.items() if name in document]
-    if "editable document allowlist" not in str(error) or not found:
+    if not found:
+        if titled := _titled_effects(document, patch):
+            return LynxError(
+                f"LYNX refuses this edit because it changes an effect that has a title of its own: {', '.join(titled)}. LYNX's Remote "
+                "API does not support the 'title' field. Trying again will not help. set_parameters still works on the effect, and "
+                "other effects can be edited; the user makes this change in LYNX.", "blocked")
         return error
     return LynxError(
         f"LYNX refuses this kind of edit for the whole project, because the project holds {' and '.join(found)}, which LYNX's "
@@ -202,9 +221,10 @@ class Client:
     def edit_document(self, change: Callable[[dict], Any]) -> Any:
         """Let change(document) edit a copy, then commit the difference as one undo step."""
         document: dict = {}
+        patch: list[dict] = []
 
         def plan():
-            nonlocal document
+            nonlocal document, patch
             document, seen = self.read_document()
             edited = copy.deepcopy(document)
             extra = change(edited)
@@ -218,7 +238,7 @@ class Client:
         except _NoChange as unchanged:
             return unchanged.extra
         except LynxError as error:
-            raise explain_refusal(error, document) from error
+            raise explain_refusal(error, document, patch) from error
 
     def patch_document(self, patch: list[dict]) -> dict:
         """Send the caller's own JSON Patch once, planned on the project as it is now."""
@@ -228,7 +248,7 @@ class Client:
                 return self.call("project.edit", {**self.fence(seen), "snapshotId": seen["snapshotId"],
                                                   "expectedDocumentHash": seen["documentHash"], "patch": patch}, write=True)
             except LynxError as error:
-                raise explain_refusal(error, document) from error
+                raise explain_refusal(error, document, patch) from error
 
     # --- notes --------------------------------------------------------------------------------------------------
 
