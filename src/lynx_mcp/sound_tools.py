@@ -7,9 +7,9 @@ import sys
 import time
 import wave
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal
 
-from typing_extensions import NotRequired
+from typing_extensions import NotRequired, TypedDict
 
 from . import music
 from .core import Ref, channel_index, given, limit, lynx, mixer_index, session, tool
