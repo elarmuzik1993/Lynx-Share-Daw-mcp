@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lynx-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for the LYNX SHARE DAW: composing, arranging, mixing, rendering and audio measurement."
 readme = "README.md"
 license = "GPL-3.0-only"

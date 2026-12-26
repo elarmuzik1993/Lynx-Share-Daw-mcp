@@ -12,28 +12,28 @@ Ask for things like *"make a 16-bar house loop"*, *"duck the bass under the kick
 
 ## Set up
 
-You need Python 3.10 or later and LYNX SHARE.
+You need Python 3.10 or later, Git and LYNX SHARE.
 
-1. Install into an environment of its own and register it with Claude Code:
+1. Download and install it:
 
    ```bash
-   python3 -m venv ~/.local/share/lynx-mcp
+   git clone https://github.com/elarmuzik1993/Lynx-Share-Daw-mcp.git
    ```
 
    ```bash
-   ~/.local/share/lynx-mcp/bin/pip install git+https://github.com/elarmuzik1993/Lynx-Share-Daw-mcp.git
+   ./Lynx-Share-Daw-mcp/install.sh
    ```
 
-   ```bash
-   claude mcp add -s user lynx -- ~/.local/share/lynx-mcp/bin/lynx-mcp
-   ```
+   On macOS and Linux this installs into `~/.local/share/lynx-mcp` and registers the server with the AI apps it finds:
+   Claude Code, Claude Desktop, Codex, Gemini CLI and Cursor. `./install.sh --help` lists the options, such as
+   registering with one app only. To update, run `git pull` in the folder, then `install.sh` again.
 
 2. In LYNX, turn on **Settings › General › Let other apps on this PC control LYNX (Remote API)**.
    (Or let the `launch_lynx` tool start LYNX with it on for that run.)
 
-3. Start a new session and ask for `get_project` to see that it connects.
+3. Restart the AI app or start a new session, and ask for `get_project` to see that it connects.
 
-Other MCP clients can run the same `lynx-mcp` command over stdio.
+Any other MCP client can run `~/.local/share/lynx-mcp/bin/lynx-mcp` over stdio.
 
 ## Tools
 
@@ -42,7 +42,8 @@ Other MCP clients can run the same `lynx-mcp` command over stdio.
 | Project | `get_project` `get_status` `launch_lynx` `set_project` `save_project_copy` `undo` `redo` `get_changes` |
 | Transport | `play` `stop` `set_loop` |
 | Channels | `list_instruments` `add_channel` `replace_instrument` `set_channel` |
-| Patterns and notes | `add_pattern` `clone_pattern` `set_pattern` `get_notes` `write_notes` `write_drums` `write_chords` `transform_notes` `quantize_notes` `humanize_notes` `copy_notes` `delete_notes` `analyze_harmony` |
+| Patterns and notes | `add_pattern` `clone_pattern` `set_pattern` `get_notes` `write_notes` `write_drums` `write_chords` `transform_notes` `quantize_notes` `humanize_notes` `copy_notes` `delete_notes` |
+| Harmony | `analyze_harmony` `check_bass` |
 | Playlist | `get_playlist` `arrange_song` `place_pattern` `place_audio` `edit_clips` `duplicate_clips` `remove_clips` `set_playlist_track` `add_marker` `remove_marker` `set_sections` |
 | Mixer | `get_mixer` `set_mixer_track` `set_track_eq` `set_send` `create_bus` `setup_sidechain` |
 | Effects and plugins | `list_effects` `add_effect` `remove_effect` `set_effect` `get_parameters` `set_parameters` `find_parameter_value` |
@@ -57,6 +58,9 @@ Other MCP clients can run the same `lynx-mcp` command over stdio.
   fresh read of the project, and LYNX refuses it if the project changed meanwhile, so it cannot overwrite the user's work.
 - **Measuring and rendering** send a copy of the project to a second, windowless LYNX with a throwaway profile. The
   open project does not need to be saved and does not change.
+- **Harmony:** `analyze_harmony` names the chords in a pattern, with Roman numerals, and `check_bass` finds bass notes
+  that clash with them. Both skip drum instruments; when a sampler plays drums, name the channels to read.
+- **Switches and menus** of plugins go to their nearest valid position. LYNX's own effects do not report theirs.
 - **Loudness** follows ITU-R BS.1770-4 and EBU R 128, checked against test signals from EBU Tech 3341 and 3342.
 
 ## Limits

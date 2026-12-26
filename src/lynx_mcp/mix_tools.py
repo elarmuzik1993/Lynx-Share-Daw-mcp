@@ -271,7 +271,22 @@ def _shown(p: dict) -> dict:
     label = p.get("label") or ""
     shown = p["displayValue"] + (f" {label}" if label and label not in p["displayValue"] else "")
     return {"index": p["index"], "name": p["name"], "value": round(p["value"], 5), "shows": shown,
-            **({"read_only": True} if p["readOnly"] else {})}
+            **({"steps": steps} if (steps := _steps(p)) else {}), **({"read_only": True} if p["readOnly"] else {})}
+
+
+def _steps(p: dict) -> int | None:
+    """How many positions a plugin's switch or menu has; None for a control that moves freely.
+
+    Only hosted plugins say so. LYNX's own effects take any value and round it themselves.
+    """
+    count = p.get("numSteps") or 0
+    return count if 1 < count < 2**31 - 1 else None
+
+
+def _snap(p: dict, value: float) -> float:
+    """The nearest position of a switch or menu. Between two of them, a plugin may refuse the value or misread it."""
+    steps = _steps(p)
+    return value if steps is None else int(value * (steps - 1) + 0.5) / (steps - 1)
 
 
 def _parameters(target: dict) -> list[dict]:
@@ -302,7 +317,8 @@ def get_parameters(track: Ref | None = None, slot: Ref | None = None, channel: R
 def set_parameters(values: dict[str, float], track: Ref | None = None, slot: Ref | None = None, channel: Ref | None = None) -> dict:
     """Set controls by name or index, each 0 to 1, e.g. {"Ceiling": 0.9}, as one undo step. Returns what the plugin then shows.
 
-    To reach a value in dB or Hz, set, read what it shows, and adjust; use find_parameter_value to do that for you.
+    Switches and menus (those that get_parameters lists with steps) go to their nearest position. To reach a value in dB
+    or Hz, use find_parameter_value.
     """
     if not 1 <= len(values) <= 64:
         raise ValueError("Give 1 to 64 values")
@@ -320,7 +336,8 @@ def _set(target: dict, values: dict[str, float]) -> tuple[list[int], dict]:
         changes = {}
         for name, value in values.items():
             index = find(have, name, "parameter")
-            changes[index] = {"index": index, "value": limit(value, 0, 1, name), "expectedValue": have[index]["value"]}
+            changes[index] = {"index": index, "value": _snap(have[index], limit(value, 0, 1, name)),
+                              "expectedValue": have[index]["value"]}
         return "plugin.parameters_set", {**lynx.fence(seen), "target": target, "parameters": list(changes.values())}, list(changes)
     reply, chosen = lynx.transact(plan)
     return chosen, reply

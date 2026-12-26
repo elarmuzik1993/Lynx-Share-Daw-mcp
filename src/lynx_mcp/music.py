@@ -63,6 +63,10 @@ def beats(tick: float) -> float:
 
 LETTERS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 SHARPS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+FLATS = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+# The usual name of each key: the spelling with fewer sharps or flats.
+MAJOR_KEYS = ["C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+MINOR_KEYS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B"]
 
 
 def pitch_class(name: str) -> int:
@@ -86,8 +90,8 @@ def key_number(value: int | str) -> int:
     return number
 
 
-def note_name(key: int) -> str:
-    return f"{SHARPS[key % 12]}{key // 12 - 1}"
+def note_name(key: int, flats: bool = False) -> str:
+    return f"{(FLATS if flats else SHARPS)[key % 12]}{key // 12 - 1}"
 
 
 SCALES = {
@@ -182,6 +186,6 @@ def detect_key(notes: list[tuple[int, float]]) -> list[dict]:
         size = math.sqrt(sum((a - ma) ** 2 for a in weights) * sum((b - mb) ** 2 for b in rotated))
         return top / size if size else 0.0
 
-    found = [{"key": f"{SHARPS[r]} {mode}", "score": round(correlation(profile, r), 3)}
-             for r in range(12) for mode, profile in (("major", _MAJOR), ("minor", _MINOR))]
+    found = [{"key": f"{names[r]} {mode}", "score": round(correlation(profile, r), 3)}
+             for r in range(12) for mode, profile, names in (("major", _MAJOR, MAJOR_KEYS), ("minor", _MINOR, MINOR_KEYS))]
     return sorted(found, key=lambda item: -item["score"])[:3]
