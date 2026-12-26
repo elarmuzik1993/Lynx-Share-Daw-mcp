@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lynx-mcp"
+version = "0.1.0"
+description = "MCP server for the LYNX SHARE DAW: composing, arranging, mixing, rendering and audio measurement."
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    # mcp 2.x moved mcp.server.fastmcp, which this server imports.
+    "mcp>=1.21.2,<2.0",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+lynx-mcp = "lynx_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lynx_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: drives an isolated LYNX started by the tests (skipped when LYNX is not installed)"]
