@@ -7,6 +7,9 @@ It uses LYNX's own [Remote Control API](https://github.com/Ka1-S/LYNX-SHARE/blob
 (local, authenticated, off by default) and LYNX's command-line export. Nothing is added to LYNX, and the
 server makes no internet connections. Tested with LYNX SHARE 0.1.35 on macOS; Windows is untested.
 
+**It must run on the same computer as LYNX.** A hosted copy, such as one started with a directory's "Deploy" button,
+cannot reach LYNX.
+
 Ask for things like *"make a 16-bar house loop"*, *"duck the bass under the kick"* or
 *"is this loud enough for Spotify?"*.
 
