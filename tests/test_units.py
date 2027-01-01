@@ -5,7 +5,7 @@ import struct
 import numpy as np
 import pytest
 
-from lynx_mcp import audio, client, music, render
+from lynx_mcp import audio, client, flstudio, music, render
 
 RATE = 48000
 
@@ -170,3 +170,104 @@ def test_single_track_render_cuts_feeders_loose():
     assert alone[1]["toMaster"] is False and alone[1]["sends"] == [[2, 0.0]]
     assert alone[3]["toMaster"] is False and alone[2] == mixer[2] and alone[4] == mixer[4]
     assert "toMaster" not in mixer[1]
+
+
+# --- exports to FL Studio ---
+
+def make_flp(path, notes, samples=(), muted=(), inserts=4):
+    """notes: {pattern: [channel, ...]}, both from 0."""
+    def long(event, body):
+        size, length = b"", len(body)
+        while length > 127:
+            size += bytes([length & 127 | 128])
+            length >>= 7
+        return bytes([event]) + size + bytes([length]) + body
+    body = b"\x09\x01"
+    for pattern, channels in notes.items():
+        body += struct.pack("<BH", 65, pattern + 1)
+        body += long(224, b"".join(struct.pack("<IHHIHH8x", 0, 16384, c, 240, 60, 0) for c in channels))
+    for i, sample in enumerate(samples):
+        body += struct.pack("<BH", 64, i) + long(196, (sample + "\0").encode("utf-16-le"))
+    for i in range(inserts):
+        body += long(236, struct.pack("<III", 0, 0x44 if i in muted else 0x4C, 0))
+    path.write_bytes(b"FLhd" + struct.pack("<IHHH", 6, 0, 2, 960) + b"FLdt" + struct.pack("<I", len(body)) + body)
+    return path
+
+
+SONG = {"channels": [{"name": "Kick", "instrument": "sampler", "mixer": 1}, {"name": "Lead", "instrument": "synth", "mixer": 2}],
+        "patterns": [{"name": "A", "notes": [[0, 240, 0, 60, 1.0], [0, 240, 1, 60, 1.0], [240, 240, 1, 62, 1.0]]}, {"name": "Empty", "notes": []}],
+        "mixer": [{"name": "Master"}, {"name": "Drums"}, {"name": "Lead", "toMaster": False, "sends": [[3, 1.0]]},
+                  {"name": "Bus", "effects": [{"kind": "reverb", "on": True}, {"kind": "delay", "on": False}]}]}
+
+
+def test_flp_with_everything(tmp_path):
+    (tmp_path / "kick.wav").write_bytes(b"x")
+    flp = flstudio.read_flp(make_flp(tmp_path / "x.flp", {0: [0, 1, 1]}, [str(tmp_path / "kick.wav"), "%FLStudioFactoryData%/x.wav"]))
+    assert flp["notes"] == {0: {0: 1, 1: 2}} and flp["muted"] == set()
+    assert flstudio.compare(SONG, flp) == {"notes_lost": [], "tracks_as_audio": [], "files_missing": []}
+
+
+def test_flp_with_losses(tmp_path):
+    """What went wrong before: a synth's notes gone, a track muted under its own recording, and that recording deleted."""
+    gone = str(tmp_path / "gone.wav")
+    found = flstudio.compare(SONG, flstudio.read_flp(make_flp(tmp_path / "x.flp", {0: [0] * 200}, [gone], muted={3})))
+    assert found["notes_lost"] == [{"channel": "Lead", "index": 1, "notes_missing": 2, "patterns": ["A"]}]
+    assert found["tracks_as_audio"] == [{"track": "Bus", "index": 3, "effects": ["reverb"], "channels": ["Lead"]}]
+    assert found["files_missing"] == [gone]
+
+
+def test_tracks_the_user_muted_are_not_losses(tmp_path):
+    flp = flstudio.read_flp(make_flp(tmp_path / "x.flp", {0: [0, 1, 1]}, muted={1, 3}))
+    mixer = [dict(t) for t in SONG["mixer"]]
+    mixer[2]["solo"] = True
+    assert flstudio.compare({**SONG, "mixer": mixer}, flp)["tracks_as_audio"] == []
+
+
+@pytest.mark.parametrize("damage", [lambda d: b"RIFF" + d[4:], lambda d: d[:-5], lambda d: b"", lambda d: d[:16]])
+def test_broken_flp(tmp_path, damage):
+    path = make_flp(tmp_path / "x.flp", {0: [0]})
+    path.write_bytes(damage(path.read_bytes()))
+    with pytest.raises(client.LynxError):
+        flstudio.read_flp(path)
+
+
+def test_only_a_pure_effect_return_is_muted():
+    mixer = [{"name": "Master"}, {"name": "Drums", "sends": [[2, 0.5]]}, {"name": "Reverb", "effects": [{"kind": "reverb"}]}]
+    song = {"channels": [{"mixer": 1}], "mixer": mixer}
+    assert flstudio._only_returns(song, {2: {0}}) == [2]
+    assert flstudio._only_returns(song, {2: set()}) == []  # its effect stays
+    mixer[1]["toMaster"] = False  # now a group: muting it would silence the drums
+    assert flstudio._only_returns(song, {2: {0}}) == []
+
+
+def test_remarks():
+    report = "ok\n\nExported exactly (1)\n  - Tempo\n\nReplaced by an FL plugin (1)\n  - Limiter\n\nLeft out (1)\n  - Reverb\n"
+    assert flstudio.remarks(report) == ["Limiter", "Reverb"]
+
+
+def test_export_writes_in_place(tmp_path, monkeypatch):
+    """The .flp holds the full paths of the audio beside it, so LYNX itself must write to the final folder."""
+    target = tmp_path / "Song.flp"
+    monkeypatch.setattr(render, "settings_dir", lambda: tmp_path / "none")
+
+    def works(arguments, env, produced):
+        assert arguments[0] == "--export-flp" and arguments[2] == str(target) and produced == target
+        assert not target.exists()  # an old file must not pass for a new one
+        target.write_text("new")
+        (tmp_path / "Song.flp.txt").write_text("ok")
+    monkeypatch.setattr(render, "run", works)
+    assert render.convert({}, target) == "ok" and target.read_text() == "new"
+    assert not (tmp_path / "Song.flp.txt").exists()
+
+    def fails(arguments, env, produced):
+        target.write_text("half")
+        raise client.LynxError("no")
+    monkeypatch.setattr(render, "run", fails)
+    with pytest.raises(client.LynxError):
+        render.convert({}, target)
+    assert target.read_text() == "new"
+
+
+def test_placeholder_keeps_the_channel_but_not_its_sound():
+    channel = {"name": "Lead", "instrument": "synth", "volume": 0.6, "mixer": 2, "uid": "7", "synthSettings": {}, "modelParams": ""}
+    assert flstudio._placeholder(channel) == {"name": "Lead", "instrument": "sampler", "volume": 0.6, "mixer": 2, "uid": "7"}
