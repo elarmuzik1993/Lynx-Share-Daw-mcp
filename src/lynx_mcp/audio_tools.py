@@ -16,9 +16,10 @@ from typing import Literal
 
 import numpy as np
 
-from . import audio, music
+from . import audio, flstudio, music
+from .client import LynxError
 from .core import Ref, limit, lynx, mixer_index, pattern_index, tool
-from .render import FORMATS, PROJECTS, SilentRender, allowed, convert, output_path, render
+from .render import FORMATS, PROJECTS, SilentRender, allowed, companion, convert, output_path, render
 
 Target = Literal["spotify", "youtube", "tidal", "amazon", "apple_music", "broadcast_ebu", "podcast"]
 PARALLEL = 3  # renders at once; each uses several cores already
@@ -265,12 +266,55 @@ def render_stems(folder: str, tracks: list[Ref] | None = None, bits: Literal[16,
             "silent_tracks_skipped": [document["mixer"][n]["name"] for n in chosen if not made[n]]}
 
 
+def _losses(found: dict) -> list[str]:
+    return ([f"'{r['channel']}' lacks {r['notes_missing']} notes" for r in found["notes_lost"]]
+            + [f"mixer track '{r['track']}' is muted under a recording of it" for r in found["tracks_as_audio"]])
+
+
 @tool()
-def export_project(path: str, overwrite: bool = False) -> dict:
-    """Write a copy of the project for another program: .flp (FL Studio), .flm (FL Studio Mobile) or .dawproject (Bitwig, Studio One, Cubase)."""
+def export_project(path: str, sound_as_audio: bool = False, overwrite: bool = False) -> dict:
+    """Write a copy of the project for another program: .flp (FL Studio), .flm (FL Studio Mobile) or .dawproject (Bitwig, Studio One, Cubase).
+
+    An .flp keeps every note. FL Studio lacks LYNX's own instruments and most of its effects: such an instrument becomes an
+    empty channel (placeholder) with its name, notes and mixer track, on which the user loads a plugin of their own, and such an
+    effect is left out. The answer lists both; tell the user. sound_as_audio=true instead keeps LYNX's sound as audio clips,
+    whose notes cannot be edited in FL; the clips' folder must then stay beside the file. An .flp is read back and checked.
+    """
     target = output_path(path, overwrite, set(PROJECTS))
-    convert(lynx.read_document()[0], target)
-    return {"file": str(target), "bytes": target.stat().st_size}
+    fl = target.suffix.lower() == ".flp"
+    if sound_as_audio and not fl:
+        raise ValueError("sound_as_audio is for .flp files")
+    beside = companion(target)
+    if beside is not None and beside.exists() and not overwrite:
+        raise ValueError(f"{beside} already exists; pass overwrite=true to replace the files in it, or choose another name")
+    document = lynx.read_document()[0]
+    result: dict = {"file": str(target)}
+    expected: dict = {"notes_lost": [], "tracks_as_audio": []}
+    if fl:
+        expected = flstudio.foresee(document)
+        if expected["files_missing"]:
+            raise LynxError(f"The project uses files that are not on this computer: {', '.join(expected['files_missing'])}")
+        if not sound_as_audio:
+            document, changed = flstudio.make_editable(document, expected)
+            result |= changed
+            expected = flstudio.foresee(document)
+            if left := _losses(expected):
+                raise LynxError(f"Not exported, because not every note can be kept: in the .flp {'; '.join(left)}. "
+                                "sound_as_audio=true exports the song with audio instead")
+    report = convert(document, target)
+    result["bytes"] = target.stat().st_size
+    if beside is not None and beside.is_dir():
+        result["audio_folder"] = str(beside)
+    if fl:
+        flp = flstudio.read_flp(target)
+        found = flstudio.compare(document, flp)
+        problems = [f"the file {f} is missing" for f in found["files_missing"]]
+        problems += [loss for loss in _losses(found) if loss not in _losses(expected)]
+        if problems:
+            raise LynxError(f"{target} was written but is not complete: {'; '.join(problems)}")
+        result |= {"notes_in_file": sum(sum(p.values()) for p in flp["notes"].values()), "check": "passed",
+                   **{k: expected[k] for k in ("notes_lost", "tracks_as_audio") if expected[k]}, "remarks": flstudio.remarks(report)}
+    return result
 
 
 # --- hearing it -------------------------------------------------------------------------------------------------

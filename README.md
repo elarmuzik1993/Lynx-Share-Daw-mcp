@@ -74,6 +74,11 @@ Any other MCP client can run `~/.local/share/lynx-mcp/bin/lynx-mcp` over stdio.
   notes, clips, effects and parameters still work. `save_project_copy` with `editable=true` writes a copy without the field,
   which can be edited once you open it; its automation follows LYNX's timing instead of FL Studio's. An effect that has a
   title of its own still refuses `set_effect`, though not `set_parameters`.
+- **Exporting to FL Studio:** an `.flp` from `export_project` keeps every note. FL has none of LYNX's own instruments and few
+  of its effects, so such an instrument becomes an empty channel with its name, notes and mixer track, ready for a plugin of
+  your own, and such an effect is left out. The answer lists both. With `sound_as_audio=true`, LYNX's sound is kept as audio clips
+  instead, without editable notes; the project then plays from the folder written beside it, by full path. Each `.flp` is read
+  back and checked for its notes, muted tracks and audio files.
 - **Deleting** a channel or pattern renumbers everything that refers to the ones after it. A project that uses a feature
   the server cannot renumber is refused rather than risked.
 - **Harmony:** `analyze_harmony` names the chords in a pattern, with Roman numerals, and `check_bass` finds bass notes

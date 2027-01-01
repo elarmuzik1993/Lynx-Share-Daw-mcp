@@ -16,7 +16,7 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from lynx_mcp import audio
+from lynx_mcp import audio, flstudio
 from lynx_mcp.client import settings_dir
 from lynx_mcp.render import lynx_binary, render
 
@@ -134,12 +134,44 @@ def test_song_from_nothing(tools, tmp_path):
         assert "already exists" in await call("render_audio", _fails=True, path=str(tmp_path / "song.wav"))
         for name in ("song.mp3", "song.flac"):
             assert (await call("render_audio", path=str(tmp_path / name)))["bytes"] > 10000
-        for name in ("song.flp", "song.dawproject"):
-            assert (await call("export_project", path=str(tmp_path / name)))["bytes"] > 1000
+        assert (await call("export_project", path=str(tmp_path / "song.dawproject")))["bytes"] > 1000
         stems = await call("render_stems", folder=str(tmp_path))
         assert len(stems["files"]) == 5 and stems["silent_tracks_skipped"] == ["Insert 2"], stems
         copy = await call("save_project_copy", path=str(tmp_path / "copy.lynx"))
         assert json.loads((tmp_path / "copy.lynx").read_text())["info"]["title"] == "Test song" and copy["bytes"] > 1000
+    tools.run(script)
+
+
+def test_export_to_fl_studio(tools, tmp_path):
+    async def script(call):
+        await call("add_pattern", name="Tune")
+        await call("write_drums", pattern="Tune", lanes={"Kick": "x---x---x---x---", "Hat": "x-x-x-x-x-x-x-x-"})
+        await call("write_notes", pattern="Tune", channel="Synth", notes=[{"key": "C2", "start": 0, "length": 2}, {"key": "G2", "start": 2, "length": 2}])
+        await call("place_pattern", pattern="Tune", start=0)
+        await call("set_channel", channel="Synth", mixer_track=5)
+        await call("add_effect", track=5, effect="Reverb")
+        # The tests share one project, so what the .flp should hold is read from it.
+        await call("save_project_copy", path=str(tmp_path / "now.lynx"))
+        project = json.loads((tmp_path / "now.lynx").read_text())
+        notes = [n for p in project["patterns"] for n in p.get("notes", [])]
+        lead = next(i for i, c in enumerate(project["channels"]) if c["name"] == "Synth")
+        flp = tmp_path / "song.flp"
+
+        made = await call("export_project", path=str(flp))
+        assert made["notes_in_file"] == len(notes) >= 14 and made["check"] == "passed" and "notes_lost" not in made and "tracks_as_audio" not in made, made
+        synth = next(c for c in made["placeholders"] if c["channel"] == "Synth")
+        assert synth["was"] == "synth" and synth["notes"] == sum(n[2] == lead for n in notes) >= 2
+        assert any("reverb" in e["effects"] for e in made["effects_left_out"])
+        read = flstudio.read_flp(flp)
+        assert read["muted"] == {i for i, t in enumerate(project["mixer"]) if t.get("muted")}
+        assert [p.name for p in tmp_path.glob("song*")] == ["song.flp"]  # nothing else to keep with it
+        assert "already exists" in await call("export_project", _fails=True, path=str(flp))
+
+        made = await call("export_project", path=str(tmp_path / "sound.flp"), sound_as_audio=True)
+        assert any(r["channel"] == "Synth" for r in made["notes_lost"]) and made["check"] == "passed"
+        sounds = flstudio.read_flp(tmp_path / "sound.flp")["samples"]
+        assert any("sound audio" in s for s in sounds) and all(os.path.isfile(s) for s in sounds if s)
+        assert (await call("export_project", path=str(tmp_path / "phone.flm")))["bytes"] > 1000
     tools.run(script)
 
 
